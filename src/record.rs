@@ -155,6 +155,7 @@ pub fn start(area: Rect, fps: u32, gif: bool, path: PathBuf) -> Result<Recording
         util::move_win(label, util::sc(10, dpi), 0, util::sc(100, dpi), ph - 2);
         let stop_btn = util::child(panel, "BUTTON", "Stop", 0, ID_STOP, font);
         util::move_win(stop_btn, pw - util::sc(78, dpi), util::sc(5, dpi), util::sc(70, dpi), ph - util::sc(12, dpi));
+        crate::ui::style_control(stop_btn);
         SetTimer(panel, 1, 500, None);
         ShowWindow(panel, SW_SHOWNOACTIVATE);
 
@@ -233,12 +234,12 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_CTLCOLORSTATIC => {
             SetTextColor(wp as HDC, 0x3539E5);
             SetBkMode(wp as HDC, TRANSPARENT as _);
-            return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+            return crate::ui::dc_brush(wp as HDC, crate::ui::theme::panel()) as LRESULT;
         }
         WM_ERASEBKGND => {
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             GetClientRect(hwnd, &mut rc);
-            FillRect(wp as HDC, &rc, GetSysColorBrush(COLOR_WINDOW));
+            FillRect(wp as HDC, &rc, crate::ui::dc_brush(wp as HDC, crate::ui::theme::panel()));
             return 1;
         }
         WM_NCHITTEST => {

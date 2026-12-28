@@ -5,6 +5,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -13,20 +16,136 @@ use crate::gdip::{Canvas, PointF, RectF};
 use crate::image::Image;
 use crate::util::{self, w};
 
-/// ARGB colors.
+/// Light and dark palettes (ARGB). `theme::text()` etc. read the active one.
 pub mod theme {
-    pub const BG: u32 = 0xFFF5F6F8;
-    pub const PANEL: u32 = 0xFFFFFFFF;
-    pub const BORDER: u32 = 0xFFE3E5EA;
-    pub const HOVER: u32 = 0xFFEFF1F4;
-    pub const PRESS: u32 = 0xFFE2E5EA;
-    pub const TEXT: u32 = 0xFF1F2328;
-    pub const MUTED: u32 = 0xFF6B7280;
-    pub const FAINT: u32 = 0xFFA3A9B3;
-    pub const ACCENT: u32 = 0xFFE8741C;
-    pub const ACCENT_HOVER: u32 = 0xFFD4630F;
-    pub const ACCENT_SOFT: u32 = 0xFFFDEEE1;
-    pub const CANVAS: u32 = 0xFFE7E9ED;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static DARK: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_dark() -> bool {
+        DARK.load(Ordering::Relaxed)
+    }
+
+    /// Returns true when the mode changed.
+    pub fn set_dark(on: bool) -> bool {
+        DARK.swap(on, Ordering::Relaxed) != on
+    }
+
+    macro_rules! palette {
+        ($($name:ident: $light:expr, $dark:expr;)*) => {
+            pub struct Palette { $(pub $name: u32,)* }
+            pub const LIGHT_PALETTE: Palette = Palette { $($name: $light,)* };
+            pub const DARK_PALETTE: Palette = Palette { $($name: $dark,)* };
+            $(pub fn $name() -> u32 {
+                if is_dark() { DARK_PALETTE.$name } else { LIGHT_PALETTE.$name }
+            })*
+        };
+    }
+
+    palette! {
+        bg: 0xFFF5F6F8, 0xFF1B1D21;
+        panel: 0xFFFFFFFF, 0xFF26292E;
+        border: 0xFFE3E5EA, 0xFF3A3E46;
+        hover: 0xFFEFF1F4, 0xFF343840;
+        press: 0xFFE2E5EA, 0xFF40454F;
+        text: 0xFF1F2328, 0xFFE8EAED;
+        muted: 0xFF6B7280, 0xFFA4ABB6;
+        faint: 0xFFA3A9B3, 0xFF7C838F;
+        disabled: 0xFFB9BEC6, 0xFF5C626D;
+        outline: 0xFFC4CAD3, 0xFF636A76;
+        accent: 0xFFE8741C, 0xFFF08A3C;
+        accent_hover: 0xFFD4630F, 0xFFD4630F;
+        accent_soft: 0xFFFDEEE1, 0xFF472D1C;
+        primary: 0xFFE8741C, 0xFFDB6A15;
+        canvas: 0xFFE7E9ED, 0xFF141619;
+        shadow: 0xFFD3D6DB, 0xFF0B0C0E;
+        tile: 0xFFEEF0F3, 0xFF1D2024;
+        field: 0xFFFFFFFF, 0xFF1D2024;
+        scrollbar: 0x55000000, 0x55FFFFFF;
+        scrollbar_active: 0x99000000, 0x99FFFFFF;
+    }
+}
+
+/// Apply "dark", "light" or "auto" (follow Windows) and restyle every open window.
+pub fn apply_theme(mode: &str) {
+    let dark = match mode {
+        "dark" => true,
+        "light" => false,
+        _ => windows_uses_dark(),
+    };
+    let changed = theme::set_dark(dark);
+    unsafe {
+        // Popup menus follow the app mode; Windows only exposes this by ordinal
+        // (135 SetPreferredAppMode: 2 = dark, 3 = light; 136 FlushMenuThemes).
+        let lib = LoadLibraryW(w("uxtheme.dll").as_ptr());
+        if !lib.is_null() {
+            if let Some(f) = GetProcAddress(lib, 135 as *const u8) {
+                let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+                set(if dark { 2 } else { 3 });
+            }
+            if let Some(f) = GetProcAddress(lib, 136 as *const u8) {
+                let flush: unsafe extern "system" fn() = std::mem::transmute(f);
+                flush();
+            }
+        }
+        if changed {
+            EnumThreadWindows(GetCurrentThreadId(), Some(restyle_proc), 0);
+        }
+    }
+    if changed {
+        crate::workspace::refresh(); // thumbnails carry the tile color
+    }
+}
+
+fn windows_uses_dark() -> bool {
+    let (key, name) = (w("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w("AppsUseLightTheme"));
+    let (mut light, mut size) = (1u32, 4u32);
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut light as *mut u32 as *mut _, &mut size);
+    }
+    light == 0
+}
+
+unsafe extern "system" fn restyle_proc(hwnd: HWND, _: LPARAM) -> BOOL {
+    style_window(hwnd);
+    1
+}
+
+/// Title bar, native child controls and repaint for one top-level window.
+pub fn style_window(hwnd: HWND) {
+    style_titlebar(hwnd);
+    style_control(hwnd);
+    unsafe {
+        EnumChildWindows(hwnd, Some(control_proc), 0);
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+}
+
+unsafe extern "system" fn control_proc(hwnd: HWND, _: LPARAM) -> BOOL {
+    style_control(hwnd);
+    1
+}
+
+/// Give a native control its dark or light system theme.
+pub fn style_control(hwnd: HWND) {
+    unsafe {
+        let mut buf = [0u16; 64];
+        GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let name = match util::from_w(&buf).to_ascii_lowercase().as_str() {
+            "edit" | "combobox" if theme::is_dark() => "DarkMode_CFD",
+            "button" | "tooltips_class32" | "monpressocanvas" if theme::is_dark() => "DarkMode_Explorer",
+            "edit" | "combobox" => "CFD",
+            "button" | "tooltips_class32" | "monpressocanvas" => "Explorer",
+            _ => return,
+        };
+        SetWindowTheme(hwnd, w(name).as_ptr(), null());
+    }
+}
+
+/// A brush in a theme color for WM_CTLCOLOR* and FillRect; owned by the DC, never freed.
+pub unsafe fn dc_brush(dc: HDC, argb: u32) -> HBRUSH {
+    SetDCBrushColor(dc, cref(argb));
+    GetStockObject(DC_BRUSH) as HBRUSH
 }
 
 /// ARGB -> COLORREF.
@@ -34,15 +153,25 @@ pub fn cref(argb: u32) -> u32 {
     ((argb >> 16) & 0xFF) | (argb & 0xFF00) | ((argb & 0xFF) << 16)
 }
 
+/// Blend from `a` to `b`: `n`/`of` of the way.
+pub fn mix(a: u32, b: u32, n: u32, of: u32) -> u32 {
+    [0, 8, 16].iter().fold(0xFF00_0000, |acc, s| {
+        let (x, y) = ((a >> s) & 0xFF, (b >> s) & 0xFF);
+        acc | ((x * (of - n) + y * n) / of) << s
+    })
+}
+
 pub fn rf(r: &RECT) -> RectF {
     RectF { x: r.left as f32, y: r.top as f32, w: (r.right - r.left) as f32, h: (r.bottom - r.top) as f32 }
 }
 
-/// Light caption that blends into the white toolbar (Windows 11; ignored elsewhere).
+/// Caption that blends into the toolbar (Windows 11; ignored elsewhere).
 pub fn style_titlebar(hwnd: HWND) {
     unsafe {
-        let caption: u32 = cref(theme::PANEL);
-        let border: u32 = cref(theme::BORDER);
+        let caption: u32 = cref(theme::panel());
+        let border: u32 = cref(theme::border());
+        let dark = theme::is_dark() as i32;
+        DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const _, 4); // immersive dark mode
         DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const _, 4);
         DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as *const _, 4);
     }
@@ -236,7 +365,7 @@ pub fn draw_icon(c: &Canvas, icon: Icon, x: f32, y: f32, size: f32, color: u32) 
         }
         Icon::Step => {
             c.fill_ellipse(r(3.0, 3.0, 18.0, 18.0), color);
-            c.text_centered(r(3.0, 3.5, 18.0, 18.0), "1", 11.5 * s, 0xFFFFFFFF);
+            c.text_centered(r(3.0, 3.5, 18.0, 18.0), "1", 11.5 * s, if luminance(color) > 0.7 { theme::panel() } else { 0xFFFFFFFF });
         }
         Icon::Blur => {
             for (i, (bx, by)) in [(4.0, 4.0), (10.0, 4.0), (16.0, 4.0), (4.0, 10.0), (10.0, 10.0), (16.0, 10.0), (4.0, 16.0), (10.0, 16.0), (16.0, 16.0)]
@@ -361,7 +490,7 @@ pub fn draw_icon(c: &Canvas, icon: Icon, x: f32, y: f32, size: f32, color: u32) 
         Icon::Settings => {
             for (yy, kx) in [(7.0, 9.0), (12.0, 15.5), (17.0, 7.5)] {
                 line((4.0, yy), (20.0, yy));
-                c.fill_ellipse(r(kx - 2.6, yy - 2.6, 5.2, 5.2), theme::PANEL);
+                c.fill_ellipse(r(kx - 2.6, yy - 2.6, 5.2, 5.2), theme::panel());
                 c.ellipse(r(kx - 2.6, yy - 2.6, 5.2, 5.2), color, sw);
             }
         }
@@ -461,6 +590,7 @@ impl Bar {
             )
         };
         unsafe { SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 420) };
+        style_control(tip);
         Bar { items, hover: None, press: None, height: 0, tip, tips: 0, tracking: false, vertical: false, origin: (0, 0) }
     }
 
@@ -680,11 +810,11 @@ impl Bar {
         {
             let c = s.canvas();
             if self.vertical {
-                c.fill_rect(RectF { x: 0.0, y: 0.0, w: s.w as f32, h: s.h as f32 }, theme::PANEL);
-                c.fill_rect(RectF { x: s.w as f32 - 1.0, y: 0.0, w: 1.0, h: s.h as f32 }, theme::BORDER);
+                c.fill_rect(RectF { x: 0.0, y: 0.0, w: s.w as f32, h: s.h as f32 }, theme::panel());
+                c.fill_rect(RectF { x: s.w as f32 - 1.0, y: 0.0, w: 1.0, h: s.h as f32 }, theme::border());
             } else {
-                c.fill_rect(RectF { x: 0.0, y: 0.0, w: s.w as f32, h: self.height as f32 }, theme::PANEL);
-                c.fill_rect(RectF { x: 0.0, y: self.height as f32 - 1.0, w: s.w as f32, h: 1.0 }, theme::BORDER);
+                c.fill_rect(RectF { x: 0.0, y: 0.0, w: s.w as f32, h: self.height as f32 }, theme::panel());
+                c.fill_rect(RectF { x: 0.0, y: self.height as f32 - 1.0, w: s.w as f32, h: 1.0 }, theme::border());
             }
             for (i, it) in self.items.iter().enumerate() {
                 let r = rf(&it.rect);
@@ -697,11 +827,11 @@ impl Bar {
                 match it.look {
                     Look::Sep if self.vertical => {
                         let y = r.y + r.h / 2.0;
-                        c.fill_rect(RectF { x: r.x + sc(6), y, w: r.w - sc(12), h: 1.0 }, theme::BORDER);
+                        c.fill_rect(RectF { x: r.x + sc(6), y, w: r.w - sc(12), h: 1.0 }, theme::border());
                     }
                     Look::Sep => {
                         let x = r.x + r.w / 2.0;
-                        c.fill_rect(RectF { x, y: r.y + sc(6), w: 1.0, h: r.h - sc(12) }, theme::BORDER);
+                        c.fill_rect(RectF { x, y: r.y + sc(6), w: 1.0, h: r.h - sc(12) }, theme::border());
                     }
                     Look::Swatch(color) => {
                         let d = sc(18);
@@ -710,33 +840,33 @@ impl Bar {
                         if it.checked || hover {
                             let rd = d + sc(8);
                             let ring = RectF { x: cx - rd / 2.0, y: cy - rd / 2.0, w: rd, h: rd };
-                            c.ellipse(ring, if it.checked { theme::ACCENT } else { 0xFFC5CAD3 }, sc(2));
+                            c.ellipse(ring, if it.checked { theme::accent() } else { theme::outline() }, sc(2));
                         }
                         let dot = RectF { x: cx - d / 2.0, y: cy - d / 2.0, w: d, h: d };
                         c.fill_ellipse(dot, color);
-                        if luminance(color) > 0.85 {
-                            c.ellipse(dot, 0xFFC5CAD3, 1.0);
+                        if (luminance(color) - luminance(theme::panel())).abs() < 0.15 {
+                            c.ellipse(dot, theme::outline(), 1.0);
                         }
                     }
                     Look::Dot(size) => {
                         if it.checked {
-                            c.fill_round(r, radius, theme::ACCENT_SOFT);
+                            c.fill_round(r, radius, theme::accent_soft());
                         } else if hover {
-                            c.fill_round(r, radius, if pressed { theme::PRESS } else { theme::HOVER });
+                            c.fill_round(r, radius, if pressed { theme::press() } else { theme::hover() });
                         }
                         let d = sc(size as i32).max(2.0);
                         let dot = RectF { x: r.x + (r.w - d) / 2.0, y: r.y + (r.h - d) / 2.0, w: d, h: d };
-                        c.fill_ellipse(dot, if it.checked { theme::ACCENT } else { theme::TEXT });
+                        c.fill_ellipse(dot, if it.checked { theme::accent() } else { theme::text() });
                     }
                     Look::Primary => {
                         let bg = if !it.enabled {
-                            0xFFF2B98C
+                            theme::disabled()
                         } else if pressed {
                             0xFFC25A0C
                         } else if hover {
-                            theme::ACCENT_HOVER
+                            theme::accent_hover()
                         } else {
-                            theme::ACCENT
+                            theme::primary()
                         };
                         c.fill_round(r, radius, bg);
                         if let Some(icon) = it.icon {
@@ -748,16 +878,16 @@ impl Bar {
                     Look::Spacer | Look::Label => {}
                     _ => {
                         if it.checked {
-                            c.fill_round(r, radius, theme::ACCENT_SOFT);
+                            c.fill_round(r, radius, theme::accent_soft());
                         } else if hover {
-                            c.fill_round(r, radius, if pressed { theme::PRESS } else { theme::HOVER });
+                            c.fill_round(r, radius, if pressed { theme::press() } else { theme::hover() });
                         }
                         let color = if !it.enabled {
-                            0xFFC3C7CE
+                            theme::disabled()
                         } else if it.checked {
-                            theme::ACCENT
+                            theme::accent()
                         } else {
-                            theme::TEXT
+                            theme::text()
                         };
                         if let Some(icon) = it.icon {
                             match it.look {
@@ -780,7 +910,7 @@ impl Bar {
         let sci = |v: i32| util::sc(v, dpi);
         for (i, it) in self.items.iter().enumerate() {
             let r = it.rect;
-            let color = if !it.enabled { 0xFFB0B5BD } else if it.checked { theme::ACCENT } else { theme::TEXT };
+            let color = if !it.enabled { theme::disabled() } else if it.checked { theme::accent() } else { theme::text() };
             let single = DT_SINGLELINE | DT_VCENTER;
             match it.look {
                 Look::IconText => {
@@ -793,18 +923,18 @@ impl Bar {
                 }
                 Look::Stacked => {
                     let tr = RECT { top: r.top + sci(38), ..r };
-                    let hc = if self.hover == Some(i) { theme::TEXT } else { theme::MUTED };
-                    s.text(fonts.small, &it.label, tr, if it.enabled { hc } else { 0xFFB0B5BD }, DT_CENTER | DT_TOP | DT_SINGLELINE);
+                    let hc = if self.hover == Some(i) { theme::text() } else { theme::muted() };
+                    s.text(fonts.small, &it.label, tr, if it.enabled { hc } else { theme::disabled() }, DT_CENTER | DT_TOP | DT_SINGLELINE);
                 }
                 Look::Text => s.text(fonts.normal, &it.label, r, color, single | DT_CENTER),
-                Look::Label => s.text(fonts.normal, &it.label, r, theme::MUTED, single | DT_CENTER),
+                Look::Label => s.text(fonts.normal, &it.label, r, theme::muted(), single | DT_CENTER),
                 Look::Brand => {
                     unsafe {
                         let size = sci(28);
                         DrawIconEx(s.dc, r.left, r.top + (r.bottom - r.top - size) / 2, util::app_icon(size), size, size, 0, null_mut(), DI_NORMAL);
                     }
                     let tr = RECT { left: r.left + sci(28 + 10), ..r };
-                    s.text(fonts.title, &it.label, tr, theme::TEXT, single | DT_LEFT);
+                    s.text(fonts.title, &it.label, tr, theme::text(), single | DT_LEFT);
                 }
                 _ => {}
             }
@@ -828,4 +958,32 @@ fn primary_start(r: &RECT, label: &str, dpi: i32, fonts: &Fonts) -> i32 {
 pub fn luminance(c: u32) -> f32 {
     let (r, g, b) = (((c >> 16) & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, (c & 0xFF) as f32);
     (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::theme::{Palette, DARK_PALETTE, LIGHT_PALETTE};
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let lum = |c: u32| {
+            let ch = |s: u32| {
+                let v = ((c >> s) & 0xFF) as f64 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for (name, p) in [("light", LIGHT_PALETTE), ("dark", DARK_PALETTE)] {
+            let Palette { text, muted, .. } = p;
+            for back in [p.bg, p.panel, p.hover, p.field] {
+                assert!(contrast(text, back) >= 7.0, "{name}: text on {back:08X}");
+                assert!(contrast(muted, back) >= 4.2, "{name}: muted on {back:08X}");
+            }
+        }
+    }
 }

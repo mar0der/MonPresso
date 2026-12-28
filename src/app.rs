@@ -103,6 +103,7 @@ pub fn run() {
         if s.start_with_windows {
             s.apply_startup(); // keep the Run entry pointing at this exe and approved
         }
+        crate::ui::apply_theme(&s.theme);
         SETTINGS.with(|c| *c.borrow_mut() = s);
 
         util::register_class(MAIN_CLASS, Some(main_proc), null_mut(), false);
@@ -215,6 +216,7 @@ pub fn apply_settings(s: Settings) {
     s.save();
     s.apply_startup();
     let _ = std::fs::create_dir_all(&s.save_folder);
+    crate::ui::apply_theme(&s.theme);
     SETTINGS.with(|c| *c.borrow_mut() = s);
     register_hotkeys(true);
     workspace::refresh();
@@ -575,6 +577,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_SHOW_WORKSPACE => {
             workspace::show();
             return 0;
+        }
+        // Windows switched between light and dark: follow it when set to.
+        WM_SETTINGCHANGE => {
+            let s = settings();
+            if s.theme == "auto" {
+                crate::ui::apply_theme(&s.theme);
+            }
         }
         WM_ENDSESSION => {
             if wp != 0 {

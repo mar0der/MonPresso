@@ -35,6 +35,8 @@ pub struct Settings {
     pub video_format: String,
     pub video_fps: u32,
     pub start_with_windows: bool,
+    /// "auto" (follow Windows), "light" or "dark".
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -58,6 +60,7 @@ impl Default for Settings {
             video_format: "mp4".into(),
             video_fps: 30,
             start_with_windows: false,
+            theme: "auto".into(),
         }
     }
 }
@@ -113,6 +116,7 @@ impl Settings {
                 "video_format" => s.video_format = if v == "gif" { v } else { "mp4".into() },
                 "video_fps" => s.video_fps = v.parse().unwrap_or(30).clamp(5, 60),
                 "start_with_windows" => s.start_with_windows = yes(&v),
+                "theme" if THEMES.contains(&v.as_str()) => s.theme = v,
                 _ => {}
             }
         }
@@ -128,7 +132,7 @@ impl Settings {
             "save_folder={}\nimage_format={}\ncopy_to_clipboard={}\nopen_editor={}\ninclude_cursor={}\n\
              delay_seconds={}\nhotkey_area={}\nhotkey_fullscreen={}\nhotkey_window={}\nhotkey_last_area={}\n\
              hotkey_record={}\nhotkey_claude={}\nhotkey_codex={}\nclaude_app={}\ncodex_app={}\n\
-             video_format={}\nvideo_fps={}\nstart_with_windows={}\n",
+             video_format={}\nvideo_fps={}\nstart_with_windows={}\ntheme={}\n",
             self.save_folder,
             self.image_format,
             self.copy_to_clipboard,
@@ -146,7 +150,8 @@ impl Settings {
             self.codex_app,
             self.video_format,
             self.video_fps,
-            self.start_with_windows
+            self.start_with_windows,
+            self.theme
         );
         let _ = std::fs::write(path, text);
     }
@@ -190,6 +195,7 @@ impl Settings {
 // Settings window
 
 const CLASS: &str = "MonPressoSettings";
+const SS_NOTIFY: u32 = 0x100;
 const ID_FOLDER: i32 = 10;
 const ID_BROWSE_FOLDER: i32 = 11;
 const ID_FORMAT: i32 = 12;
@@ -201,7 +207,11 @@ const ID_HK_BASE: i32 = 20;
 const ID_VFORMAT: i32 = 32;
 const ID_FPS: i32 = 33;
 const ID_STARTUP: i32 = 34;
+const ID_THEME: i32 = 35;
+/// Added to a checkbox id for its clickable label.
+const LABEL_OF: i32 = 100;
 
+const THEMES: [&str; 3] = ["auto", "light", "dark"];
 const DELAYS: [u32; 6] = [0, 1, 2, 3, 5, 10];
 const FPS: [u32; 4] = [15, 24, 30, 60];
 const HOTKEY_LABELS: [&str; 7] = [
@@ -227,7 +237,7 @@ thread_local! {
 }
 
 pub fn register() {
-    util::register_class(CLASS, Some(wndproc), unsafe { GetStockObject(WHITE_BRUSH) } as HBRUSH, false);
+    util::register_class(CLASS, Some(wndproc), null_mut(), false);
 }
 
 pub fn dialog_hwnd() -> HWND {
@@ -285,10 +295,14 @@ unsafe fn build(hwnd: HWND, d: &mut Dialog, s: &Settings, dpi: i32) {
     let hint = |text: &str| util::child(hwnd, "STATIC", text, 0, ID_HINT, d.fonts.small);
     let heading = |text: &str| util::child(hwnd, "STATIC", text, 0, ID_HEADING, d.fonts.title);
     let edit = |text: &str, id: i32| util::child(hwnd, "EDIT", text, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32, id, f);
-    let check = |text: &str, id: i32, on: bool| {
+    // Themed checkboxes ignore text colors, so only the box is shown and a label
+    // beside it draws the text; clicking the label toggles the box.
+    let check = |text: &str, id: i32, on: bool, y: i32| {
         let h = util::child(hwnd, "BUTTON", text, WS_TABSTOP | BS_AUTOCHECKBOX as u32, id, f);
         SendMessageW(h, BM_SETCHECK, on as usize, 0);
-        h
+        util::move_win(h, cx, y, sc(13), sc(22));
+        let l = util::child(hwnd, "STATIC", text, SS_NOTIFY, id + LABEL_OF, f);
+        util::move_win(l, cx + sc(22), y + sc(3), full - sc(22), sc(19));
     };
     let combo = |id: i32, items: &[String], sel: usize| {
         let h = util::child(hwnd, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, id, f);
@@ -317,11 +331,11 @@ unsafe fn build(hwnd: HWND, d: &mut Dialog, s: &Settings, dpi: i32) {
     let dsel = DELAYS.iter().position(|d| *d == s.delay_seconds).unwrap_or(0);
     place(combo(ID_DELAY, &delays, dsel), cx, y, sc(160), sc(200));
     y += row + sc(2);
-    place(check("Copy every capture to the clipboard", ID_COPY, s.copy_to_clipboard), cx, y, full, sc(22));
+    check("Copy every capture to the clipboard", ID_COPY, s.copy_to_clipboard, y);
     y += sc(28);
-    place(check("Open the editor after a capture", ID_EDITOR, s.open_editor), cx, y, full, sc(22));
+    check("Open the editor after a capture", ID_EDITOR, s.open_editor, y);
     y += sc(28);
-    place(check("Include the mouse pointer", ID_CURSOR, s.include_cursor), cx, y, full, sc(22));
+    check("Include the mouse pointer", ID_CURSOR, s.include_cursor, y);
     y += sc(44);
 
     place(heading("Hotkeys"), lx, y, full, sc(26));
@@ -358,7 +372,11 @@ unsafe fn build(hwnd: HWND, d: &mut Dialog, s: &Settings, dpi: i32) {
 
     place(heading("General"), lx, y, full, sc(26));
     y += sc(36);
-    place(check("Start MonPresso with Windows (in the tray)", ID_STARTUP, s.start_with_windows), cx, y, full, sc(22));
+    field_label("Theme", y);
+    let tsel = THEMES.iter().position(|t| *t == s.theme).unwrap_or(0);
+    place(combo(ID_THEME, &["Same as Windows".into(), "Light".into(), "Dark".into()], tsel), cx, y, sc(160), sc(200));
+    y += row + sc(2);
+    check("Start MonPresso with Windows (in the tray)", ID_STARTUP, s.start_with_windows, y);
     y += sc(44);
 
     d.footer_y = y;
@@ -377,7 +395,10 @@ unsafe fn build(hwnd: HWND, d: &mut Dialog, s: &Settings, dpi: i32) {
         WS_EX_DLGMODALFRAME,
         dpi as u32,
     );
-    SetWindowPos(hwnd, null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+    let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
+    let (wx, wy) = util::centered_rect(ww, wh);
+    SetWindowPos(hwnd, null_mut(), wx, wy, ww, wh, SWP_NOZORDER);
+    crate::ui::style_window(hwnd);
 }
 
 unsafe fn control(hwnd: HWND, id: i32) -> HWND {
@@ -404,6 +425,7 @@ unsafe fn collect(hwnd: HWND) -> Result<Settings, String> {
     s.open_editor = checked(hwnd, ID_EDITOR);
     s.include_cursor = checked(hwnd, ID_CURSOR);
     s.start_with_windows = checked(hwnd, ID_STARTUP);
+    s.theme = THEMES[selected(hwnd, ID_THEME).min(THEMES.len() - 1)].into();
     let mut hk = Vec::new();
     for i in 0..HOTKEY_LABELS.len() as i32 {
         let text = util::get_text(control(hwnd, ID_HK_BASE + i)).trim().to_string();
@@ -456,6 +478,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     DestroyWindow(hwnd);
                 }
                 ID_BROWSE_FOLDER => browse_folder(hwnd),
+                id if [ID_COPY, ID_EDITOR, ID_CURSOR, ID_STARTUP].contains(&(id - LABEL_OF)) => {
+                    // STN_CLICKED / STN_DBLCLK on a checkbox label
+                    SendMessageW(control(hwnd, id - LABEL_OF), BM_CLICK, 0, 0);
+                }
                 _ => {}
             }
             return 0;
@@ -468,24 +494,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dc = wp as HDC;
             SetBkMode(dc, TRANSPARENT as _);
             let color = match GetDlgCtrlID(lp as HWND) {
-                ID_HINT => crate::ui::theme::MUTED,
-                ID_HEADING => crate::ui::theme::TEXT,
-                _ => 0xFF3A3F47,
+                ID_HINT => crate::ui::theme::muted(),
+                ID_HEADING => crate::ui::theme::text(),
+                _ => crate::ui::theme::text(),
             };
             SetTextColor(dc, crate::ui::cref(color));
-            return GetStockObject(WHITE_BRUSH) as LRESULT;
+            return crate::ui::dc_brush(dc, crate::ui::theme::panel()) as LRESULT;
         }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = wp as HDC;
+            let back = crate::ui::theme::field();
+            SetTextColor(dc, crate::ui::cref(crate::ui::theme::text()));
+            SetBkColor(dc, crate::ui::cref(back));
+            return crate::ui::dc_brush(dc, back) as LRESULT;
+        }
+        // Corners behind the push buttons.
+        WM_CTLCOLORBTN => return crate::ui::dc_brush(wp as HDC, crate::ui::theme::bg()) as LRESULT,
         WM_ERASEBKGND => {
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             GetClientRect(hwnd, &mut rc);
-            FillRect(wp as HDC, &rc, GetStockObject(WHITE_BRUSH) as HBRUSH);
+            FillRect(wp as HDC, &rc, crate::ui::dc_brush(wp as HDC, crate::ui::theme::panel()));
             if let Some(d) = util::state::<Dialog>(hwnd) {
                 let band = RECT { top: d.footer_y, ..rc };
-                let b = CreateSolidBrush(crate::ui::cref(crate::ui::theme::BG));
+                let b = CreateSolidBrush(crate::ui::cref(crate::ui::theme::bg()));
                 FillRect(wp as HDC, &band, b);
                 DeleteObject(b as HGDIOBJ);
                 let line = RECT { top: d.footer_y, bottom: d.footer_y + 1, ..rc };
-                let b = CreateSolidBrush(crate::ui::cref(crate::ui::theme::BORDER));
+                let b = CreateSolidBrush(crate::ui::cref(crate::ui::theme::border()));
                 FillRect(wp as HDC, &line, b);
                 DeleteObject(b as HGDIOBJ);
             }

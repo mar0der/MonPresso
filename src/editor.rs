@@ -552,6 +552,7 @@ pub fn open(path: Option<String>, img: Image) {
         ui::style_titlebar(hwnd);
         let e = &mut *ed;
         e.build();
+        ui::style_control(e.canvas);
         e.layout();
         e.zoom_fit();
         e.set_tool(Tool::Arrow);
@@ -885,17 +886,17 @@ impl Editor {
         let st = Surface::new(cw, sh);
         {
             let c = st.canvas();
-            c.fill_rect(RectF { x: 0.0, y: 0.0, w: cw as f32, h: sh as f32 }, theme::PANEL);
-            c.fill_rect(RectF { x: 0.0, y: 0.0, w: cw as f32, h: 1.0 }, theme::BORDER);
+            c.fill_rect(RectF { x: 0.0, y: 0.0, w: cw as f32, h: sh as f32 }, theme::panel());
+            c.fill_rect(RectF { x: 0.0, y: 0.0, w: cw as f32, h: 1.0 }, theme::border());
         }
         let pad = self.sc(14);
         let dims = format!("{} × {} px", self.img().w, self.img().h);
         let dims_w = ui::text_extent(self.fonts.bold, &dims);
         let flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS;
-        st.text(self.fonts.bold, &dims, RECT { left: pad, top: 0, right: pad + dims_w + self.sc(10), bottom: sh }, theme::TEXT, flags);
+        st.text(self.fonts.bold, &dims, RECT { left: pad, top: 0, right: pad + dims_w + self.sc(10), bottom: sh }, theme::text(), flags);
         let hint = TOOLS.iter().find(|t| t.0 == self.tool).map(|t| t.3).unwrap_or("");
         let text = if self.note.is_empty() { hint.to_string() } else { self.note.clone() };
-        let color = if self.note.is_empty() { theme::MUTED } else { theme::ACCENT };
+        let color = if self.note.is_empty() { theme::muted() } else { theme::accent() };
         st.text(self.fonts.normal, &text, RECT { left: pad + dims_w + self.sc(24), top: 0, right: cw - pad, bottom: sh }, color, flags);
         st.present(hdc, 0, ch - sh);
         EndPaint(self.hwnd, &ps);
@@ -1263,15 +1264,14 @@ impl Editor {
             self.back = (dc, bmp, cw, ch);
         }
         let dc = self.back.0;
-        let bg = CreateSolidBrush(ui::cref(theme::CANVAS));
+        let bg = CreateSolidBrush(ui::cref(theme::canvas()));
         FillRect(dc, &RECT { left: 0, top: 0, right: cw, bottom: ch }, bg);
         DeleteObject(bg as HGDIOBJ);
 
         let (ox, oy, dw, dh) = self.view();
         // Soft drop shadow and hairline border around the page.
-        for (i, shade) in [0xDCDEE2u32, 0xD5D7DC, 0xCDD0D5].iter().enumerate() {
-            let d = 3 - i as i32;
-            let b = CreateSolidBrush(*shade);
+        for d in (1..=3).rev() {
+            let b = CreateSolidBrush(ui::cref(ui::mix(theme::canvas(), theme::shadow(), (4 - d) as u32, 3)));
             FillRect(dc, &RECT { left: ox - d + 1, top: oy - d + 2, right: ox + dw + d - 1, bottom: oy + dh + d + 1 }, b);
             DeleteObject(b as HGDIOBJ);
         }

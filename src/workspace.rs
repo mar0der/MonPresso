@@ -39,7 +39,6 @@ const CMD_SHOW: usize = 6;
 const CMD_DELETE: usize = 7;
 
 const EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "bmp", "gif", "mp4"];
-const TILE_BG: u32 = 0xFFEEF0F3;
 
 struct Card {
     path: PathBuf,
@@ -387,7 +386,7 @@ impl Workspace {
                 let result = if s.to_ascii_lowercase().ends_with(".mp4") {
                     Some((video_tile(tw, th), 0, 0))
                 } else {
-                    crate::gdip::thumbnail(&s, tw, th, TILE_BG)
+                    crate::gdip::thumbnail(&s, tw, th, theme::tile())
                 };
                 let Some(result) = result else { continue };
                 let payload = Box::into_raw(Box::new((i, result)));
@@ -463,7 +462,7 @@ impl Workspace {
         // Pass 1: card shapes.
         {
             let c = s.canvas();
-            c.fill_rect(RectF { x: 0.0, y: 0.0, w: cw as f32, h: ch as f32 }, theme::BG);
+            c.fill_rect(RectF { x: 0.0, y: 0.0, w: cw as f32, h: ch as f32 }, theme::bg());
             for i in 0..self.cards.len() {
                 let r = self.screen_rect(i);
                 if !visible(&r) {
@@ -472,17 +471,17 @@ impl Workspace {
                 let sel = self.selected[i];
                 let hov = self.hover == Some(i);
                 let rr = ui::rf(&r);
-                c.fill_round(rr, radius, if sel { theme::ACCENT_SOFT } else { theme::PANEL });
+                c.fill_round(rr, radius, if sel { theme::accent_soft() } else { theme::panel() });
                 let (bc, bw) = if sel {
-                    (theme::ACCENT, self.sc(2) as f32)
+                    (theme::accent(), self.sc(2) as f32)
                 } else if hov {
-                    (0xFFC2C7D0, 1.5)
+                    (theme::outline(), 1.5)
                 } else {
-                    (theme::BORDER, 1.0)
+                    (theme::border(), 1.0)
                 };
                 c.stroke_round(rr, radius, bc, bw);
                 let tr = RectF { x: rr.x + inset as f32, y: rr.y + inset as f32, w: tw as f32, h: th as f32 };
-                c.fill_round(tr, self.sc(6) as f32, TILE_BG);
+                c.fill_round(tr, self.sc(6) as f32, theme::tile());
             }
         }
         // Pass 2: thumbnails.
@@ -502,7 +501,7 @@ impl Workspace {
                 if !visible(&r) {
                     continue;
                 }
-                let bg = if self.selected[i] { theme::ACCENT_SOFT } else { theme::PANEL };
+                let bg = if self.selected[i] { theme::accent_soft() } else { theme::panel() };
                 let tr = RectF { x: (r.left + inset) as f32, y: (r.top + inset) as f32, w: tw as f32, h: th as f32 };
                 let k = self.sc(3) as f32;
                 c.stroke_round(
@@ -518,13 +517,13 @@ impl Workspace {
                 }
             }
             if let Some(sb) = self.scrollbar() {
-                let col = if self.drag_scroll.is_some() { 0x99000000 } else { 0x55000000 };
+                let col = if self.drag_scroll.is_some() { theme::scrollbar_active() } else { theme::scrollbar() };
                 c.fill_round(ui::rf(&sb), self.sc(3) as f32, col);
             }
             if self.cards.is_empty() {
                 let size = self.sc(64) as f32;
                 let cy = header + view_h / 2 - self.sc(70);
-                draw_icon(&c, Icon::Area, (cw as f32 - size) / 2.0, cy as f32, size, theme::FAINT);
+                draw_icon(&c, Icon::Area, (cw as f32 - size) / 2.0, cy as f32, size, theme::faint());
             }
         }
         // Pass 4: text.
@@ -533,7 +532,7 @@ impl Workspace {
             let y = sec.y + header - self.scroll;
             let r = RECT { left: self.sc(26), top: y, right: cw - self.sc(26), bottom: y + self.sc(40) };
             if r.bottom > header && r.top < header + view_h {
-                s.text(self.fonts.bold, &sec.title, r, theme::TEXT, single);
+                s.text(self.fonts.bold, &sec.title, r, theme::text(), single);
             }
         }
         for i in 0..self.cards.len() {
@@ -545,8 +544,8 @@ impl Workspace {
             let ty = r.top + inset + th + self.sc(6);
             let left = r.left + self.sc(10);
             let right = r.right - self.sc(10);
-            s.text(self.fonts.normal, &card.name, RECT { left, top: ty, right, bottom: ty + self.sc(18) }, theme::TEXT, single);
-            s.text(self.fonts.small, &card.meta(), RECT { left, top: ty + self.sc(18), right, bottom: ty + self.sc(34) }, theme::MUTED, single);
+            s.text(self.fonts.normal, &card.name, RECT { left, top: ty, right, bottom: ty + self.sc(18) }, theme::text(), single);
+            s.text(self.fonts.small, &card.meta(), RECT { left, top: ty + self.sc(18), right, bottom: ty + self.sc(34) }, theme::muted(), single);
             if !card.badge.is_empty() {
                 let k = self.sc(3);
                 let bx = r.left + inset + k * 2;
@@ -558,14 +557,14 @@ impl Workspace {
         if self.cards.is_empty() {
             let cy = header + view_h / 2 + self.sc(6);
             let full = |top: i32, h: i32| RECT { left: 0, top, right: cw, bottom: top + h };
-            s.text(self.fonts.title, "No captures yet", full(cy, self.sc(28)), theme::TEXT, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            s.text(self.fonts.title, "No captures yet", full(cy, self.sc(28)), theme::text(), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
             let hk = crate::app::settings().hotkey_area;
             let hint = if hk.is_empty() {
                 "Click Capture area to take your first screenshot.".to_string()
             } else {
                 format!("Press {hk} or click Capture area to take your first screenshot.")
             };
-            s.text(self.fonts.normal, &hint, full(cy + self.sc(30), self.sc(22)), theme::MUTED, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            s.text(self.fonts.normal, &hint, full(cy + self.sc(30), self.sc(22)), theme::muted(), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         }
 
         // Header and footer go on top.
@@ -573,8 +572,8 @@ impl Workspace {
         let fh = self.footer_h();
         {
             let c = s.canvas();
-            c.fill_rect(RectF { x: 0.0, y: (ch - fh) as f32, w: cw as f32, h: fh as f32 }, theme::PANEL);
-            c.fill_rect(RectF { x: 0.0, y: (ch - fh) as f32, w: cw as f32, h: 1.0 }, theme::BORDER);
+            c.fill_rect(RectF { x: 0.0, y: (ch - fh) as f32, w: cw as f32, h: fh as f32 }, theme::panel());
+            c.fill_rect(RectF { x: 0.0, y: (ch - fh) as f32, w: cw as f32, h: 1.0 }, theme::border());
         }
         let n = self.cards.len();
         let sel = self.selected.iter().filter(|s| **s).count();
@@ -585,8 +584,8 @@ impl Workspace {
             format!("{n} capture{}   ·   {folder}", if n == 1 { "" } else { "s" })
         };
         let fr = RECT { left: self.sc(16), top: ch - fh, right: cw - self.sc(16), bottom: ch };
-        s.text(self.fonts.small, &left, fr, theme::MUTED, single);
-        s.text(self.fonts.small, "Double-click to edit  ·  Right-click for more", fr, theme::FAINT, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        s.text(self.fonts.small, &left, fr, theme::muted(), single);
+        s.text(self.fonts.small, "Double-click to edit  ·  Right-click for more", fr, theme::faint(), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
 
         s.present(hdc, 0, 0);
         EndPaint(self.hwnd, &ps);
